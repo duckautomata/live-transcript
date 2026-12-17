@@ -58,6 +58,17 @@ export default defineConfig(() => {
                     console.log(`\nGenerated version.json with buildTime: ${buildTime}`);
                 },
             },
+            {
+                name: "generate-cloudflare-headers",
+                writeBundle(options) {
+                    // The names in assets/ change with their content, so browsers can keep those files for good.
+                    // Cloudflare only reads _headers from the root of dist/, one level above this build.
+                    fs.writeFileSync(
+                        path.resolve(options.dir, "../_headers"),
+                        "/live-transcript/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n",
+                    );
+                },
+            },
         ],
         base: "/live-transcript/",
         define: {
