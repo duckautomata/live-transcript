@@ -14,6 +14,7 @@ import {
     urlLabel,
     validateEvent,
     fieldProblems,
+    descriptionUses,
     cooldownPreset,
     defaultEventName,
     previewNoteShort,
@@ -22,6 +23,8 @@ import {
     placeOnOwnLine,
     previewBlankNotes,
     previewShortenedNote,
+    throttleWaitMs,
+    MAX_PREVIEW_THROTTLE_MS,
 } from "./notifications";
 
 const limits = {
@@ -33,6 +36,7 @@ const limits = {
     webhooks: 10,
     cooldownSeconds: 7 * 24 * 60 * 60,
     eventsPerChannel: 100,
+    descriptionUses: 3,
 };
 const hook = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789ABCD";
 const defaults = {
@@ -122,6 +126,21 @@ describe("validateEvent", () => {
         const ev = { ...good(), webhooks: [{ name: "", url: "" }] };
         expect(validateEvent(ev, limits)).toEqual(["Add at least one Discord webhook."]);
         expect(validateEvent(ev, limits, { needWebhooks: false })).toEqual([]);
+    });
+
+    it("bounds {description} per field, as the server does, embed on or off", () => {
+        expect(descriptionUses("{description} {description:2} {description:0} {Description} {description:x}")).toBe(2);
+        const four = "{description}{description:1}{description}{description:12}";
+        const ev = { ...good(), content: four, embed: { ...good().embed, footer: four } };
+        const { list, byPath } = fieldProblems(ev, limits);
+        expect(byPath.content).toBe("The message can use {description} at most 3 times.");
+        expect(byPath["embed.footer"]).toBe("The embed footer can use {description} at most 3 times.");
+        expect(list).toHaveLength(2);
+        const off = { ...good(), embedEnabled: false, content: "x", embed: { ...good().embed, title: four } };
+        expect(validateEvent(off, limits)).toEqual(["The embed title can use {description} at most 3 times."]);
+        const three = { ...good(), content: "{description}{description}{description:0}{description}" };
+        expect(validateEvent(three, limits)).toEqual([]);
+        expect(validateEvent(ev, { ...limits, descriptionUses: undefined })).toHaveLength(2);
     });
 
     it("refuses an empty message when the embed is off, and a bad color", () => {
@@ -345,5 +364,21 @@ describe("editor helpers", () => {
         expect(eventSummary({ webhooks: [], cooldownSeconds: 0, sentCount: 0 })).toBe(
             "no webhooks · no gap · never sent",
         );
+    });
+});
+
+describe("throttleWaitMs", () => {
+    it("waits as long as the server asked", () => {
+        expect(throttleWaitMs(3, 1)).toBe(3000);
+        expect(throttleWaitMs(3, 5)).toBe(3000);
+        expect(throttleWaitMs(600, 1)).toBe(MAX_PREVIEW_THROTTLE_MS);
+    });
+
+    it("backs off on its own when the wait is unknown", () => {
+        expect(throttleWaitMs(0, 1)).toBe(1000);
+        expect(throttleWaitMs(0, 2)).toBe(2000);
+        expect(throttleWaitMs(0, 3)).toBe(4000);
+        expect(throttleWaitMs(0, 50)).toBe(MAX_PREVIEW_THROTTLE_MS);
+        expect(throttleWaitMs(0, 0)).toBe(1000);
     });
 });

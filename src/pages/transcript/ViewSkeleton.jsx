@@ -1,21 +1,26 @@
-import { Box, Divider, Skeleton, Typography } from "@mui/material";
-import { CloudOff } from "@mui/icons-material";
+import { Box, Button, Divider, Skeleton, Typography } from "@mui/material";
+import { CloudOff, Refresh } from "@mui/icons-material";
 import TranscriptSkeleton from "./TranscriptSkeleton";
+import { useAppStore } from "../../store/store";
 
 /**
  * Skeleton for the View component.
  * Handles offline/connecting states and renders TranscriptSkeleton.
  * @param {object} props
- * @param {'online' | 'loading' | 'connecting' | 'offline'} [props.serverStatus] - Current server connection status.
+ * @param {'online' | 'loading' | 'connecting' | 'reconnecting' | 'offline'} [props.serverStatus] - Current server connection status.
  */
 export default function ViewSkeleton({ serverStatus = "loading" }) {
+    const requestReconnect = useAppStore((state) => state.requestReconnect);
     const isOffline = serverStatus === "offline";
     const statusText = serverStatus === "connecting" ? "Connecting..." : "Loading Transcript...";
 
     return (
         <>
             {isOffline ? (
+                // The connection keeps retrying in the background (with a growing wait), so this is never a
+                // dead end; the button only skips the wait.
                 <Box
+                    data-testid="connection-offline"
                     sx={{
                         display: "flex",
                         flexDirection: "column",
@@ -23,15 +28,25 @@ export default function ViewSkeleton({ serverStatus = "loading" }) {
                         justifyContent: "center",
                         textAlign: "center",
                         height: "50vh",
+                        px: 2,
                     }}
                 >
                     <CloudOff color="error" sx={{ fontSize: 60, mb: 2 }} />
                     <Typography variant="h5" component="h2" sx={{ mb: 1 }}>
-                        Connection Failed
+                        Can&apos;t Reach the Server
                     </Typography>
                     <Typography sx={{ color: "text.secondary" }}>
-                        Could not establish a connection to the server.
+                        Still trying - the transcript will load on its own once the server is back.
                     </Typography>
+                    <Button
+                        variant="outlined"
+                        startIcon={<Refresh />}
+                        onClick={requestReconnect}
+                        data-testid="connection-retry"
+                        sx={{ mt: 2 }}
+                    >
+                        Retry now
+                    </Button>
                 </Box>
             ) : (
                 <Box sx={{ height: "95vh", overflow: "hidden" }}>

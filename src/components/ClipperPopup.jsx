@@ -25,9 +25,31 @@ import RegionsPlugin from "wavesurfer.js/dist/plugins/regions.esm.js";
 import { RestartAlt, PlayArrow, Pause, VolumeUp } from "@mui/icons-material";
 import { unixToRelative } from "../logic/dateTime";
 import { downloadClipUrl, playClipUrl } from "../logic/mediaUrls";
+import { isAbortError, postClipRequest } from "../logic/clipRequest";
 
 /** Stable empty list for the idle state (see the transcript selector below). */
 const EMPTY_TRANSCRIPT = [];
+
+/**
+ * Starts tracking a new clip or trim request in `ref`, cancelling the one before it. The returned object is
+ * the request's token: once `ref.current` is anything else, the request was cancelled or replaced and its
+ * answer must change nothing.
+ * @param {{ current: { controller: AbortController | null } }} ref
+ */
+function beginRequest(ref) {
+    ref.current.controller?.abort();
+    ref.current = { controller: new AbortController() };
+    return ref.current;
+}
+
+/**
+ * Cancels the request in flight, if any: aborts its fetch and retires its token, so a late answer is ignored.
+ * @param {{ current: { controller: AbortController | null } }} ref
+ */
+function cancelRequest(ref) {
+    ref.current.controller?.abort();
+    ref.current = { controller: null };
+}
 
 /**
  * A popup dialog for configuring and downloading media clips.
@@ -66,6 +88,11 @@ const ClipperPopup = ({ wsKey }) => {
     const [fileFormat, setFileFormat] = useState("");
     const [formatError, setFormatError] = useState(false);
     const [creationError, setCreationError] = useState("");
+
+    // The clip or trim request the dialog is waiting for (see beginRequest). Closing the dialog, Cancel and
+    // unmounting cancel it, so an answer that lands later cannot download, change step or show an error.
+    const requestRef = useRef({ controller: null });
+    useEffect(() => () => cancelRequest(requestRef), []);
 
     // WaveSurfer state
     const waveformRef = useRef(null);
@@ -124,32 +151,20 @@ const ClipperPopup = ({ wsKey }) => {
 
         setCreationError("");
         setIsCreating(true);
+        const request = beginRequest(requestRef);
+        const isCurrent = () => requestRef.current === request;
 
         const start = Math.min(clipStartIndex, clipEndIndex);
         const end = Math.max(clipStartIndex, clipEndIndex);
 
         try {
-            const response = await fetch(`${server}/${wsKey}/clip`, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                },
-                body: JSON.stringify({
-                    stream_id: selectedId,
-                    start: start,
-                    end: end,
-                    type: fileFormat,
-                }),
-            });
-
-            if (!response.ok) {
-                throw new Error(`Server returned ${response.status}`);
-            }
-
-            const data = await response.json();
-            // Expecting { "status": "success", "clip_id": "..." }
-
-            const id = data.clip_id;
+            const id = await postClipRequest(
+                `${server}/${wsKey}/clip`,
+                { stream_id: selectedId, start: start, end: end, type: fileFormat },
+                "clip",
+                { signal: request.controller.signal },
+            );
+            if (!isCurrent()) return;
             setClipId(id);
 
             if (skipPreview) {
@@ -160,9 +175,12 @@ const ClipperPopup = ({ wsKey }) => {
                 setStep("preview");
             }
         } catch (error) {
-            setCreationError(`Unable to create the clip: ${error.message}`);
+            if (!isCurrent() || isAbortError(error)) return;
+            // postClipRequest's messages are written for people (rate limited, busy, media expired, ...).
+            setCreationError(error.message);
         } finally {
-            setIsCreating(false);
+            // A cancelled request leaves isCreating to whatever closed the dialog or started the next request.
+            if (isCurrent()) setIsCreating(false);
         }
     };
 
@@ -176,35 +194,31 @@ const ClipperPopup = ({ wsKey }) => {
 
         if (isTrimmed) {
             setIsTrimming(true);
+            const request = beginRequest(requestRef);
+            const isCurrent = () => requestRef.current === request;
             try {
-                const response = await fetch(`${server}/${wsKey}/trim`, {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                    },
-                    body: JSON.stringify({
+                const newClipId = await postClipRequest(
+                    `${server}/${wsKey}/trim`,
+                    {
                         stream_id: selectedId,
                         clip_id: clipId,
                         file_format: fileFormat,
                         start: trimRegion.start,
                         end: trimRegion.end,
-                    }),
-                });
-
-                if (!response.ok) {
-                    throw new Error(`Trim failed with status ${response.status}`);
-                }
-
-                const data = await response.json();
-                const newClipId = data.clip_id;
+                    },
+                    "trim",
+                    { signal: request.controller.signal },
+                );
+                if (!isCurrent()) return;
 
                 const url = downloadClipUrl(mediaBaseUrl, wsKey, selectedId, newClipId, fileFormat, clipName);
                 window.location.href = url;
                 handleReset();
             } catch (error) {
-                setCreationError(`Unable to trim clip: ${error.message}`);
+                if (!isCurrent() || isAbortError(error)) return;
+                setCreationError(error.message);
             } finally {
-                setIsTrimming(false);
+                if (isCurrent()) setIsTrimming(false);
             }
         } else {
             const url = downloadClipUrl(mediaBaseUrl, wsKey, selectedId, clipId, fileFormat, clipName);
@@ -312,7 +326,10 @@ const ClipperPopup = ({ wsKey }) => {
         handleClose();
     };
 
+    // Every way out of the dialog (Cancel, the backdrop, Escape, a finished download) ends up here.
     const handleClose = () => {
+        cancelRequest(requestRef);
+        setIsCreating(false);
         setClipName("");
         setFileFormat("");
         setFormatError(false);
@@ -662,7 +679,13 @@ const ClipperPopup = ({ wsKey }) => {
                             </FormControl>
                         </Box>
                         {creationError && (
-                            <Typography variant="body2" color="error" sx={{ mt: 1, textAlign: "center" }}>
+                            <Typography
+                                variant="body2"
+                                color="error"
+                                role="alert"
+                                data-testid="clip-error"
+                                sx={{ mt: 1, textAlign: "center" }}
+                            >
                                 {creationError}
                             </Typography>
                         )}
@@ -921,7 +944,13 @@ const ClipperPopup = ({ wsKey }) => {
                             </Typography>
                         )}
                         {creationError && (
-                            <Typography variant="body2" color="error" sx={{ mt: 1, textAlign: "center" }}>
+                            <Typography
+                                variant="body2"
+                                color="error"
+                                role="alert"
+                                data-testid="clip-error"
+                                sx={{ mt: 1, textAlign: "center" }}
+                            >
                                 {creationError}
                             </Typography>
                         )}

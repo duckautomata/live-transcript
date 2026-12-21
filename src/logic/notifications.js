@@ -70,6 +70,23 @@ export function newEvent(defaults) {
     };
 }
 
+/** The server's cap on {description} uses per field, for a server that does not say (limits.descriptionUses). */
+const DEFAULT_DESCRIPTION_USES = 3;
+
+/**
+ * How many times a template uses {description}, bare or as {description:N}. A count of zero is not a
+ * use: the server leaves it as written, like any other typo.
+ * @param {string | undefined} text
+ * @returns {number}
+ */
+export function descriptionUses(text) {
+    let n = 0;
+    for (const m of (text || "").matchAll(/\{description(?::(\d{1,2}))?\}/g)) {
+        if (m[1] === undefined || Number(m[1]) > 0) n++;
+    }
+    return n;
+}
+
 /**
  * The problems with a draft, each attached to the field it belongs to, in
  * the order the form shows them. An empty list means the server will accept
@@ -108,6 +125,19 @@ export function fieldProblems(ev, limits, { needWebhooks = true } = {}) {
     const content = ev.content || "";
     if (content.length > limits.content) add("content", `The message is longer than ${limits.content} characters.`);
     if (!ev.embedEnabled && !content.trim()) add("content", "With the embed off, the message needs some text.");
+
+    // The server bounds {description} per field, embed on or off (a disabled
+    // embed keeps its text), since each use can cost a whole description.
+    const maxUses = limits.descriptionUses || DEFAULT_DESCRIPTION_USES;
+    const embed = ev.embed || {};
+    for (const [path, label, text] of [
+        ["content", "The message", content],
+        ["embed.title", "The embed title", embed.title],
+        ["embed.description", "The embed description", embed.description],
+        ["embed.footer", "The embed footer", embed.footer],
+    ]) {
+        if (descriptionUses(text) > maxUses) add(path, `${label} can use {description} at most ${maxUses} times.`);
+    }
 
     if (ev.embedEnabled) {
         const e = ev.embed || {};
@@ -172,6 +202,22 @@ export function cooldownPreset(seconds) {
 export function defaultEventName(triggers) {
     const parts = (triggers || []).map((t) => TRIGGER_SHORT[t] || t);
     return parts.length ? `${parts.join(" + ")} pings` : "New event";
+}
+
+/** Longest wait before the editor asks for a preview again after a refusal. */
+export const MAX_PREVIEW_THROTTLE_MS = 30_000;
+
+/**
+ * How long the editor waits before asking for a preview again after the server answered 429 (too many
+ * previews) or 503 (busy): the server's Retry-After when the browser can read it, otherwise 1s doubling
+ * per refusal in a row; capped either way.
+ * @param {number} retryAfter - seconds, 0 when there was none
+ * @param {number} refusals - refusals in a row, including this one
+ * @returns {number} milliseconds
+ */
+export function throttleWaitMs(retryAfter, refusals) {
+    if (retryAfter > 0) return Math.min(retryAfter * 1000, MAX_PREVIEW_THROTTLE_MS);
+    return Math.min(1000 * 2 ** Math.min(Math.max(0, refusals - 1), 16), MAX_PREVIEW_THROTTLE_MS);
 }
 
 /**

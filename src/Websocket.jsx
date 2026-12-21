@@ -3,6 +3,13 @@ import { useEffect, useRef, useState } from "react";
 import { LOG_MSG, LOG_WARN, LOG_ERROR } from "./logic/debug";
 import { wsServer } from "./config";
 import { useAppStore } from "./store/store";
+import {
+    OFFLINE_AFTER_FAILURES,
+    PROBE_MIN_GAP_MS,
+    PROBE_TIMEOUT_MS,
+    STABLE_CONNECTION_MS,
+    reconnectDelay,
+} from "./logic/reconnect";
 
 import useWebSocketModule, { ReadyState } from "react-use-websocket";
 
@@ -79,13 +86,24 @@ const HIDDEN_DISCONNECT_MS = 10 * 60 * 1000; // 10 minutes
  */
 
 /**
- * @typedef {"newLine" | "newStream" | "pastStreams" | "status" | "sync" | "partialSync" | "newMedia" | "deletedStream"} Events
+ * An admin edited a stream's details. Carries the stream's whole record after the edit; it may be the
+ * current stream or a past one. isLive is only there to complete the record: an edit never changes it.
+ * @typedef {object} EventUpdatedStreamData
+ * @property {string} streamId
+ * @property {string} streamTitle
+ * @property {string} startTime
+ * @property {MediaType} mediaType
+ * @property {boolean} isLive
+ */
+
+/**
+ * @typedef {"newLine" | "newStream" | "pastStreams" | "status" | "sync" | "partialSync" | "newMedia" | "deletedStream" | "updatedStream" | "pong"} Events
  */
 
 /**
  * @typedef {object} WebSocketMessage
  * @property {Events} event
- * @property {EventSyncData | EventNewLineData | EventNewStreamData | EventPastStreamData | EventStatusData | EventNewMediaData | EventDeletedStreamData} [data]
+ * @property {EventSyncData | EventNewLineData | EventNewStreamData | EventPastStreamData | EventStatusData | EventNewMediaData | EventDeletedStreamData | EventUpdatedStreamData} [data]
  */
 
 /**
@@ -107,6 +125,7 @@ export const Websocket = ({ wsKey }) => {
     const setTranscript = useAppStore((state) => state.setTranscript);
     const addTranscriptLine = useAppStore((state) => state.addTranscriptLine);
     const updateLineMedia = useAppStore((state) => state.updateLineMedia);
+    const applyStreamUpdate = useAppStore((state) => state.applyStreamUpdate);
     const recalculateClipRange = useAppStore((state) => state.recalculateClipRange);
     const addMetric = useAppStore((state) => state.addMetric);
     const resetTranscript = useAppStore((state) => state.resetTranscript);
@@ -115,14 +134,102 @@ export const Websocket = ({ wsKey }) => {
     const setPastStreams = useAppStore((state) => state.setPastStreams);
     const removePastStream = useAppStore((state) => state.removePastStream);
     const setDeletedStreamNotice = useAppStore((state) => state.setDeletedStreamNotice);
+    const reconnectRequest = useAppStore((state) => state.reconnectRequest);
 
     const lastReceiveTime = useRef(Date.now());
+    // True once the server's transcript is on screen. A dropped connection then keeps it visible under the
+    // "reconnecting" banner instead of going back to the skeleton. Set by a sync, not by an open socket: a
+    // socket that opens and closes before syncing has put nothing on screen.
     const hasConnected = useRef(false);
     const hasReceivedPartialSync = useRef(false);
     const [shouldConnect, setShouldConnect] = useState(true);
+    // shouldConnect without waiting for a render, so the socket callbacks see a deliberate teardown at once.
+    const shouldConnectRef = useRef(true);
+    // Failed attempts in a row; drives the backoff. A connection only counts as a success once it has
+    // synced and stayed up for a while (or on a deliberate restart), not when the socket opens, so a server
+    // that accepts connections and then drops them is still backed off instead of hit every second.
+    const failures = useRef(0);
+    // When the current connection synced (0 when it has not).
+    const syncedAt = useRef(0);
+    const restartTimer = useRef(null);
+    const probeTimer = useRef(null);
+    const lastProbeAt = useRef(0);
     const disconnectTimeout = useRef(null);
     const hiddenAt = useRef(null);
     const readyStateRef = useRef(ReadyState.CLOSED);
+    const getSocketRef = useRef(() => null);
+    const handledReconnectRequest = useRef(reconnectRequest);
+
+    /** Stop waiting for an answer to a liveness ping. */
+    const clearProbe = () => {
+        if (probeTimer.current) {
+            clearTimeout(probeTimer.current);
+            probeTimer.current = null;
+        }
+    };
+
+    /** Show that there is no working connection: keep the transcript up if there is one. */
+    const showDisconnected = () => {
+        if (hasConnected.current) {
+            setServerStatus("reconnecting");
+        } else {
+            // Nothing on screen yet: after a few failures say the server cannot be reached (still retrying).
+            setServerStatus(failures.current >= OFFLINE_AFTER_FAILURES ? "offline" : "connecting");
+        }
+        hasReceivedPartialSync.current = false;
+        setIsSynced(false);
+    };
+
+    /**
+     * Tear the connection down and open a new one right away, skipping any backoff wait.
+     *
+     * @param {boolean} fresh - also show the skeleton (not the stale transcript) until the new sync. Used
+     *   when the local state can no longer be reconciled with the server, e.g. the active stream was just
+     *   deleted: pulling a fresh partialSync + pastStreams is simpler than mutating state in place.
+     */
+    const restartConnection = (fresh) => {
+        if (fresh) hasConnected.current = false;
+        failures.current = 0;
+        syncedAt.current = 0;
+        clearProbe();
+        hasReceivedPartialSync.current = false;
+        setIsSynced(false);
+        setServerStatus(hasConnected.current ? "reconnecting" : "connecting");
+        shouldConnectRef.current = false;
+        setShouldConnect(false);
+        // Re-enable on the next tick so React flushes the false update first
+        // and the hook fully tears the old connection down before reopening.
+        clearTimeout(restartTimer.current);
+        restartTimer.current = setTimeout(() => {
+            restartTimer.current = null;
+            shouldConnectRef.current = true;
+            setShouldConnect(true);
+        }, 100);
+    };
+
+    /**
+     * Make sure a socket that looks open still works: after a network change or a frozen tab it can stay
+     * "open" long after the connection died. The server answers a ping with a pong; if nothing at all
+     * arrives in time, reconnect.
+     */
+    const probeConnection = () => {
+        if (readyStateRef.current !== ReadyState.OPEN || probeTimer.current) return;
+        // Never mid-sync: a multi-megabyte sync on a slow link can take longer than the probe allows, and
+        // cutting it short would only start another one.
+        if (!useAppStore.getState().isSynced) return;
+        const now = Date.now();
+        if (now - lastProbeAt.current < PROBE_MIN_GAP_MS) return;
+        lastProbeAt.current = now;
+        sendMessage(JSON.stringify({ event: "ping", data: { timestamp: now } }));
+        probeTimer.current = setTimeout(() => {
+            probeTimer.current = null;
+            LOG_WARN("WebSocket did not answer a ping; reconnecting");
+            restartConnection(false);
+        }, PROBE_TIMEOUT_MS);
+    };
+
+    /** Whether a socket event belongs to the connection we want, not to one we already closed on purpose. */
+    const isCurrentSocket = (event) => shouldConnectRef.current && event?.target === getSocketRef.current();
 
     useEffect(() => {
         const handleVisibilityChange = () => {
@@ -142,19 +249,25 @@ export const Websocket = ({ wsKey }) => {
                     // socket may have a backlog of frames buffered while frozen.
                     // Tear down and reopen so the server replies with a fresh
                     // sync instead of us replaying the queued newLine events.
-                    triggerReconnect();
+                    restartConnection(true);
                 } else if (readyStateRef.current === ReadyState.OPEN) {
-                    // Came back quickly and the socket survived - resume as-is.
-                    setServerStatus("online");
+                    // Came back quickly and the socket survived - resume as-is. Status updates are skipped
+                    // while hidden, so catch up on a sync that arrived meanwhile.
+                    if (hasReceivedPartialSync.current || useAppStore.getState().isSynced) {
+                        setServerStatus("online");
+                    }
+                    // A tab in the background long enough to be frozen may hold a socket that only looks open.
+                    if (hiddenDuration >= PROBE_MIN_GAP_MS) probeConnection();
                 } else {
-                    // Came back quickly but the socket dropped while hidden
-                    // (or the disconnect timer fired) - re-enable to reconnect.
-                    setShouldConnect(true);
+                    // The socket dropped while hidden (or the disconnect timer fired): reconnect now rather
+                    // than wait out a backoff that grew while nobody was looking.
+                    restartConnection(false);
                 }
             } else {
                 hiddenAt.current = Date.now();
                 disconnectTimeout.current = setTimeout(() => {
                     setServerStatus("connecting");
+                    shouldConnectRef.current = false;
                     setShouldConnect(false);
                     disconnectTimeout.current = null;
                     hasReceivedPartialSync.current = false;
@@ -162,54 +275,64 @@ export const Websocket = ({ wsKey }) => {
             }
         };
 
+        // Back online after a network drop: an attempt made while offline is doomed and the backoff may
+        // be long by now, so connect at once (or check that a socket that looks open still works).
+        const handleOnline = () => {
+            if (!shouldConnectRef.current) return; // deliberately disconnected; returning to the tab reconnects
+            if (readyStateRef.current === ReadyState.OPEN) {
+                probeConnection();
+            } else {
+                restartConnection(false);
+            }
+        };
+
         document.addEventListener("visibilitychange", handleVisibilityChange);
+        window.addEventListener("online", handleOnline);
         return () => {
             document.removeEventListener("visibilitychange", handleVisibilityChange);
+            window.removeEventListener("online", handleOnline);
+            clearTimeout(disconnectTimeout.current);
+            clearTimeout(restartTimer.current);
+            clearProbe();
         };
     }, []);
 
+    // "Retry now" in the offline view and the reconnecting banner.
+    useEffect(() => {
+        if (reconnectRequest === handledReconnectRequest.current) return;
+        handledReconnectRequest.current = reconnectRequest;
+        restartConnection(false);
+    }, [reconnectRequest]);
+
     // If the page is not visible, pass null to useWebSocket to close/prevent connection
     // When it becomes visible again, the URL is passed, causing a reconnect
-    const { lastJsonMessage, sendMessage, readyState } = useWebSocket(shouldConnect ? WS_URL : null, {
+    const { lastJsonMessage, sendMessage, readyState, getWebSocket } = useWebSocket(shouldConnect ? WS_URL : null, {
         share: false,
-        shouldReconnect: () => shouldConnect, // Only reconnect if we want to be connected
-        reconnectAttempts: 10,
-        reconnectInterval: 3000,
+        // Keep retrying for as long as this tab wants a connection: there is no attempt limit, so the page
+        // recovers on its own from an outage of any length.
+        shouldReconnect: (event) => isCurrentSocket(event),
+        reconnectAttempts: Infinity,
+        // Called once per close, after onClose counted the failure.
+        reconnectInterval: () => reconnectDelay(failures.current - 1),
         onOpen: () => {
             window.perfConnectStartTime = performance.now();
             setServerStatus("loading");
-            hasConnected.current = true;
             hasReceivedPartialSync.current = false;
             setIsSynced(false);
         },
-        onClose: () => {
-            if (document.hidden) {
-                return;
-                // If not visible, we don't need to update status or can leave it as is
-                // because the user isn't looking.
-            }
-            if (hasConnected.current) {
-                setServerStatus("reconnecting");
-            } else {
-                setServerStatus("connecting");
-            }
-            hasReceivedPartialSync.current = false;
-            setIsSynced(false);
+        onClose: (event) => {
+            if (!isCurrentSocket(event)) return;
+            // A connection that synced and held up was a success: this drop starts the backoff over.
+            if (syncedAt.current && Date.now() - syncedAt.current >= STABLE_CONNECTION_MS) failures.current = 0;
+            syncedAt.current = 0;
+            failures.current += 1;
+            clearProbe();
+            // If not visible, leave the status as is: the user isn't looking, and coming back reconnects.
+            if (document.hidden) return;
+            showDisconnected();
         },
-        onError: () => {
-            if (document.hidden) {
-                return;
-            }
-            if (hasConnected.current) {
-                setServerStatus("reconnecting");
-            } else {
-                setServerStatus("connecting");
-            }
-            hasReceivedPartialSync.current = false;
-            setIsSynced(false);
-        },
-        onReconnectStop: () => setServerStatus("offline"),
     });
+    getSocketRef.current = getWebSocket;
 
     useEffect(() => {
         readyStateRef.current = readyState;
@@ -217,6 +340,9 @@ export const Websocket = ({ wsKey }) => {
     useEffect(() => {
         hasConnected.current = false;
         hasReceivedPartialSync.current = false;
+        failures.current = 0;
+        syncedAt.current = 0;
+        clearProbe();
         setIsSynced(false);
         resetTranscript();
         resetPastStreams();
@@ -239,6 +365,9 @@ export const Websocket = ({ wsKey }) => {
             return;
         }
 
+        // Anything from the server proves the connection works.
+        clearProbe();
+
         const { event, data } = lastJsonMessage;
         switch (event) {
             case "newLine":
@@ -255,6 +384,7 @@ export const Websocket = ({ wsKey }) => {
                 break;
             case "partialSync":
                 resetState(data);
+                markConnected();
                 {
                     const syncReceivedAt = performance.now();
                     if (window.perfConnectStartTime) {
@@ -271,6 +401,7 @@ export const Websocket = ({ wsKey }) => {
                 break;
             case "sync":
                 resetState(data);
+                markConnected();
                 {
                     const syncReceivedAt = performance.now();
                     if (window.perfConnectStartTime) {
@@ -293,6 +424,9 @@ export const Websocket = ({ wsKey }) => {
             case "deletedStream":
                 handleDeletedStream(data);
                 break;
+            case "updatedStream":
+                handleUpdatedStream(data);
+                break;
             case "pong": {
                 const { timestamp } = data;
                 const latency = Date.now() - timestamp;
@@ -310,6 +444,12 @@ export const Websocket = ({ wsKey }) => {
                 break;
         }
     }, [lastJsonMessage]);
+
+    /** A sync arrived: the transcript is on screen, and the connection starts proving it holds up. */
+    const markConnected = () => {
+        hasConnected.current = true;
+        if (!syncedAt.current) syncedAt.current = Date.now();
+    };
 
     /**
      * Resets the application state with the provided client data.
@@ -451,21 +591,21 @@ export const Websocket = ({ wsKey }) => {
     };
 
     /**
-     * Force the WebSocket to tear down and reopen so the server can re-sync
-     * us from scratch. Used when the local state is no longer reconcilable
-     * with the server (e.g. the active stream just got deleted) - pulling a
-     * fresh partialSync + pastStreams is simpler than mutating state in place.
-     *
-     * Clearing hasConnected makes the imminent onClose go through the
-     * "connecting" branch (skeleton view) instead of "reconnecting" (which
-     * keeps stale content on screen).
+     * @param {EventUpdatedStreamData | null} data
      */
-    const triggerReconnect = () => {
-        hasConnected.current = false;
-        setShouldConnect(false);
-        // Re-enable on the next tick so React flushes the false update first
-        // and the hook fully tears the old connection down before reopening.
-        setTimeout(() => setShouldConnect(true), 100);
+    const handleUpdatedStream = (data) => {
+        if (!data) {
+            LOG_ERROR("handleUpdatedStream data is null");
+            return;
+        }
+
+        LOG_MSG("handleUpdatedStream data", data);
+
+        // An admin fixed the stream's title, start time or media type. The pastStreams list the server
+        // sends next leaves out the current stream, so this event is the only way that one gets the edit.
+        applyStreamUpdate(data);
+        // The media type decides where a half-built clip may end.
+        recalculateClipRange();
     };
 
     /**
@@ -496,7 +636,7 @@ export const Websocket = ({ wsKey }) => {
         // consistent state (next active stream + updated past-streams list).
         const currentStreamId = useAppStore.getState().streamId;
         if (wasLive || currentStreamId === streamId) {
-            triggerReconnect();
+            restartConnection(true);
             return;
         }
 
