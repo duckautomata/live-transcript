@@ -26,6 +26,7 @@ import InfoPopup from "./components/InfoPopup";
 import DevToolsPopup from "./components/DevToolsPopup";
 import DeletedStreamSnackbar from "./components/DeletedStreamSnackbar";
 import ToastSnackbar from "./components/ToastSnackbar";
+import ErrorBoundary from "./components/ErrorBoundary";
 import { usePageTitle } from "./logic/usePageTitle";
 import { currentPage } from "./logic/links";
 
@@ -96,20 +97,26 @@ function App() {
                         {wsKey ? (
                             <>
                                 <Websocket wsKey={wsKey} />
-                                <Routes>
-                                    {/* Keyed so search, tab and jump state never leak from one streamer to the next. */}
-                                    <Route path={`${wsKey}/*`} element={<View key={wsKey} wsKey={wsKey} />} />
-                                    <Route path={`${wsKey}/graph/`} element={<StreamWordCount />} />
-                                    <Route path={`${wsKey}/track/`} element={<Tracker wsKey={wsKey} />} />
-                                    <Route path={`${wsKey}/tagFixer/`} element={<TagFormatter wsKey={wsKey} />} />
-                                </Routes>
+                                {/* A render error shows a notice in the page area instead of blanking the app;
+                                    the sidebar stays usable, and any navigation gives the page a fresh start. */}
+                                <ErrorBoundary resetKey={location.key}>
+                                    <Routes>
+                                        {/* Keyed so search, tab and jump state never leak from one streamer to the next. */}
+                                        <Route path={`${wsKey}/*`} element={<View key={wsKey} wsKey={wsKey} />} />
+                                        <Route path={`${wsKey}/graph/`} element={<StreamWordCount />} />
+                                        <Route path={`${wsKey}/track/`} element={<Tracker wsKey={wsKey} />} />
+                                        <Route path={`${wsKey}/tagFixer/`} element={<TagFormatter wsKey={wsKey} />} />
+                                    </Routes>
+                                </ErrorBoundary>
                             </>
                         ) : (
-                            <Routes>
-                                <Route path="/censor" element={<CensorPage />} />
-                                <Route path="/notifications/*" element={<NotificationsPage />} />
-                                <Route path="*" element={<Home />} />
-                            </Routes>
+                            <ErrorBoundary resetKey={location.key}>
+                                <Routes>
+                                    <Route path="/censor" element={<CensorPage />} />
+                                    <Route path="/notifications/*" element={<NotificationsPage />} />
+                                    <Route path="*" element={<Home />} />
+                                </Routes>
+                            </ErrorBoundary>
                         )}
                     </Sidebar>
                 </>

@@ -50,8 +50,16 @@ export async function loadInDevmode(page, pathUrl, setup) {
     const mockDataStr = await fs.readFile(path.resolve(__dirname, "mocks/mockData.json"), "utf8");
     const mockData = JSON.parse(mockDataStr);
 
-    // Mock Websockets
+    // Mock Websockets. Every connection the page opens is kept in `page.mockSockets` (oldest first), so a
+    // test can push server events with `page.mockSockets.at(-1).send(...)` or drop one with `.close()`.
+    // A test may set `page.mockSocketHandler(ws, count)` to take over new connections: when it returns
+    // true the default sync is not sent (e.g. to refuse connections while the "server" is down).
+    const sockets = [];
+    page.mockSockets = sockets;
     await page.routeWebSocket(/.*/, (ws) => {
+        sockets.push(ws);
+        if (page.mockSocketHandler && page.mockSocketHandler(ws, sockets.length)) return;
+
         ws.onMessage(async (msg) => {
             // handle any client-to-server WS messages here if needed (e.g., ping)
             if (typeof msg === "string") {
@@ -92,10 +100,16 @@ export async function loadInDevmode(page, pathUrl, setup) {
         await route.fulfill({ body: mockScheduleCsv, contentType: "text/csv" });
     });
 
-    // Mock Past Transcripts Endpoint
+    // Mock Past Transcripts Endpoint. Like the server, a stream it does not have is a 404.
     await page.route("**/transcript/*", async (route) => {
         if (route.request().resourceType() === "fetch" || route.request().resourceType() === "xhr") {
-            await route.fulfill({ json: mockData.pastStreamTranscript || {} });
+            const id = decodeURIComponent(new URL(route.request().url()).pathname.split("/").pop());
+            const known = (mockData.pastStreams?.data?.streams || []).some((s) => s.streamId === id);
+            if (!known) {
+                await route.fulfill({ status: 404, contentType: "text/plain", body: "Stream not found\n" });
+                return;
+            }
+            await route.fulfill({ json: mockData.pastStreamTranscript || [] });
         } else {
             await route.fallback();
         }

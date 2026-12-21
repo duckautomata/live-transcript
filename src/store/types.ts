@@ -76,10 +76,18 @@ export interface TagPopupSlice {
 }
 
 export interface ServerSlice {
-    serverStatus: "online" | "loading" | "connecting" | "offline";
+    /**
+     * connecting: no transcript yet, trying to connect; loading: connected, waiting for the sync;
+     * online: synced; reconnecting: lost the connection, the last transcript stays on screen;
+     * offline: no transcript yet and the server cannot be reached (still retrying).
+     */
+    serverStatus: "online" | "loading" | "connecting" | "reconnecting" | "offline";
     isSynced: boolean;
+    /** Bumped to ask the WebSocket to retry right away instead of waiting out its backoff. */
+    reconnectRequest: number;
     setServerStatus: (status: ServerSlice["serverStatus"]) => void;
     setIsSynced: (isSynced: boolean) => void;
+    requestReconnect: () => void;
 }
 
 export interface TranscriptSlice {
@@ -103,7 +111,22 @@ export interface TranscriptSlice {
     addTranscriptLine: (newLine: TranscriptLine, receivedAt?: number) => void;
     updateLineMedia: (streamId: string, files: Files, available?: boolean) => void;
     updateLineVodAccurate: (ids: number[], vodAccurate: boolean) => void;
+    /**
+     * Applies an admin's edit of a stream's details (the server's updatedStream event) to wherever the
+     * stream is held: the current stream, the past-stream list, or both. Never changes isLive.
+     */
+    applyStreamUpdate: (update: StreamUpdate | null | undefined) => void;
     resetTranscript: () => void;
+}
+
+/** A stream's details after an admin edit, as the server's updatedStream event carries them. */
+export interface StreamUpdate {
+    streamId: string;
+    streamTitle?: string;
+    /** Unix seconds; the server sends it as a string. */
+    startTime?: string | number;
+    mediaType?: string;
+    isLive?: boolean;
 }
 
 export interface PastStreamSlice {
@@ -115,7 +138,8 @@ export interface PastStreamSlice {
     deletedStreamNotice: string | null;
     setPastStreamViewing: (streamId: string) => void;
     setPastStreams: (data: StreamInfo[]) => void;
-    setPastStreamTranscript: (data: TranscriptLine[]) => void;
+    /** Anything but an array (a `null` body from an older server, say) is stored as an empty transcript. */
+    setPastStreamTranscript: (data: TranscriptLine[] | null | undefined) => void;
     removePastStream: (streamId: string) => void;
     setDeletedStreamNotice: (title: string | null) => void;
     resetPastStreams: () => void;

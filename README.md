@@ -7,6 +7,7 @@ Transcribes a live stream near real-time with a live latency of 4-6 seconds.
 _System_
 
 - **[Live Transcript System](#live-transcript-system)**
+- **[Connection](#connection)**
 - **[Guide](#guide)**
 
 _Development_
@@ -34,6 +35,12 @@ All three programs work together to transcribe a livestream for us to use in rea
 - Server acts as a cache layer between Worker and Client. It will store the current transcript. Once it receives a new transcript line, it will be broadcast to all connected clients.
 - Client (this) is the UI that renders the transcript for us to use.
 
+### Connection
+
+The transcript page holds one WebSocket to the server per channel. If it drops (a server restart, a network change), the transcript stays on screen under a "Reconnecting" banner and the page reconnects on its own: the wait starts at about a second and doubles up to 30 seconds, each wait randomly shortened or lengthened by up to half so that viewers dropped together do not all come back at the same moment. It never gives up while the tab is open. Coming back to the tab or the browser coming back online reconnects at once, and so do the **Retry** buttons on the banner and on the "Can't Reach the Server" screen (shown when the page has not been able to load a transcript yet). A socket that only looks open after a network change or a long time in the background is checked with a ping and replaced if it does not answer.
+
+Admin edits to a stream's details (title, start time, media type) reach every open page as they happen, through the server's `updatedStream` event. A render error shows a "Something went wrong" notice in the page area instead of a blank page; the sidebar keeps working and any navigation recovers.
+
 ### Guide
 
 A guide on how to use the website can be found by clicking the `Help` question mark icon on the sidebar.
@@ -44,7 +51,7 @@ A guide on how to use the website can be found by clicking the `Help` question m
 
 The bell icon on the sidebar opens the Notifications page: create a free account and set up **notification events** that post to your own Discord webhooks when a streamer goes live, schedules a stream, or publishes a video or short, with your own message, pings and embed. Events belong to your account and are visible to nobody else. The page also shows whether the server's live detection is healthy and what it recently detected. An account can be shared by a whole mod team: everyone signs in at once, and **Sessions** in the account menu shows who is signed in and can sign any of them out. The sign-up and change-password forms can generate a 32-character random password for you (it is copied to the clipboard - keep it in a password manager). Accounts are bearer-token sessions kept in local storage; see the server's README for the security model.
 
-Each event is edited on its own page (`/notifications/events/new/` or `/notifications/events/<id>/`) as four steps - when, where, what it says, how often - beside a server-rendered Discord preview. The draft lives in a small store (`src/logic/eventDraft.js`) that every field subscribes to individually, so typing re-renders one input, and it is mirrored to session storage under `lt-event-draft:<account>:<channel>:<id>` so a browser tab switch, a reload or a session expiry never loses it; saving, discarding or signing out clears it. The preview is re-rendered only when the message or card changes, once typing pauses, and the last rendering stays on screen while the next one loads.
+Each event is edited on its own page (`/notifications/events/new/` or `/notifications/events/<id>/`) as four steps - when, where, what it says, how often - beside a server-rendered Discord preview. The draft lives in a small store (`src/logic/eventDraft.js`) that every field subscribes to individually, so typing re-renders one input, and it is mirrored to session storage under `lt-event-draft:<account>:<channel>:<id>` so a browser tab switch, a reload or a session expiry never loses it; saving, discarding or signing out clears it. The preview is re-rendered only when the message or card changes, once typing pauses, and the last rendering stays on screen while the next one loads. When the server is busy or limits how often previews are rendered (429 or 503), the last rendering stays up as "updating" and the latest draft is rendered once the server's wait is over.
 
 ## Development
 

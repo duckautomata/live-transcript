@@ -1,7 +1,9 @@
-import { TranscriptSlice, AppSliceCreator } from "./types";
+import { AppStore, TranscriptSlice, AppSliceCreator, StreamInfo } from "./types";
 
 // oxlint-disable-next-line no-unused-vars
 import * as examples from "./exampleTranscriptData";
+
+const MEDIA_TYPES: StreamInfo["mediaType"][] = ["none", "audio", "video"];
 
 export const createTranscriptSlice: AppSliceCreator<TranscriptSlice> = (set) => ({
     streamId: "",
@@ -68,6 +70,34 @@ export const createTranscriptSlice: AppSliceCreator<TranscriptSlice> = (set) => 
             return {
                 transcript: state.transcript.map((line) => (idSet.has(line.id) ? { ...line, vodAccurate } : line)),
             };
+        });
+    },
+    applyStreamUpdate: (update) => {
+        if (!update || !update.streamId) return;
+        // The server sends the stream's whole record, but only fields that are present and valid are
+        // taken. isLive is left alone: an edit never changes it, and live/ended keeps arriving as `status`.
+        const fields: Partial<Pick<StreamInfo, "streamTitle" | "startTime" | "mediaType">> = {};
+        if (typeof update.streamTitle === "string") fields.streamTitle = update.streamTitle;
+        const startTime = Number(update.startTime);
+        if (update.startTime !== undefined && update.startTime !== "" && Number.isFinite(startTime)) {
+            fields.startTime = startTime;
+        }
+        if (MEDIA_TYPES.includes(update.mediaType as StreamInfo["mediaType"])) {
+            fields.mediaType = update.mediaType as StreamInfo["mediaType"];
+        }
+        if (Object.keys(fields).length === 0) return;
+
+        set((state) => {
+            const partial: Partial<AppStore> = {};
+            if (state.streamId === update.streamId) Object.assign(partial, fields);
+            // The current stream is normally not in the past list; an ended one is patched here as well as
+            // by the pastStreams list the server sends next.
+            if (state.pastStreams.some((s) => s.streamId === update.streamId)) {
+                partial.pastStreams = state.pastStreams.map((s) =>
+                    s.streamId === update.streamId ? { ...s, ...fields } : s,
+                );
+            }
+            return Object.keys(partial).length > 0 ? partial : state;
         });
     },
     resetTranscript: () =>
