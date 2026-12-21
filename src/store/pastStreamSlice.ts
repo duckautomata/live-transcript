@@ -18,7 +18,9 @@ export const createPastStreamSlice: AppSliceCreator<PastStreamSlice> = (set) => 
             })),
             pastStreamsLoaded: true,
         }),
-    setPastStreamTranscript: (data) => set({ pastStreamTranscript: data }),
+    // The transcript is read as an array on every render (and by updateLineMedia), so a body that is not
+    // one - `null` for an empty stream from older servers - must never reach the store.
+    setPastStreamTranscript: (data) => set({ pastStreamTranscript: Array.isArray(data) ? data : [] }),
     removePastStream: (streamId) =>
         set((state) => {
             const next: Partial<PastStreamSlice> = {

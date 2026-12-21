@@ -409,6 +409,38 @@ test.describe("Transcript line", () => {
     });
 });
 
+/**
+ * Picks two lines that have media and opens the clip editor with MP3 chosen.
+ * @param {import("@playwright/test").Page} page
+ */
+async function openClipEditor(page) {
+    await page.getByTestId("clip-mode-button").click();
+    await page.getByTestId(`line-button-${mockconst.emptyLineId - 2}`).click();
+    await page.getByTestId(`line-button-${mockconst.emptyLineId - 3}`).click();
+    await expect(page.getByText("Clip Editor")).toBeVisible();
+    await page.getByRole("combobox", { name: "File Format" }).click();
+    await page.getByRole("option", { name: "MP3 (Audio)" }).click();
+}
+
+/**
+ * A /clip route handler that holds its (successful) answer until `release()` is called. `received` resolves
+ * when the request arrives and `answered` once the answer was sent, or dropped because the page cancelled it.
+ */
+function heldClipAnswer() {
+    const held = {};
+    const released = new Promise((resolve) => (held.release = resolve));
+    let onReceived, onAnswered;
+    held.received = new Promise((resolve) => (onReceived = resolve));
+    held.answered = new Promise((resolve) => (onAnswered = resolve));
+    held.handler = async (route) => {
+        onReceived();
+        await released;
+        await route.fulfill({ json: { status: "success", clip_id: "test_clip" } }).catch(() => {});
+        onAnswered();
+    };
+    return held;
+}
+
 test.describe("Transcript clipping", () => {
     test("clip mode changes line buttons and colors", async ({ page }, testInfo) => {
         await loadInDevmode(page, mockconst.keyName);
@@ -703,6 +735,171 @@ test.describe("Transcript clipping", () => {
         await expect(page.getByText("Clip Editor")).not.toBeVisible();
     });
 
+    test("explains why the server refused a clip or a trim", async ({ page }) => {
+        test.skip(process.env.MOCK_API !== "true", "needs the mocked server");
+        page.allowConsoleError("the server responded with a status of");
+        // What the next /clip and /trim answer; the server sends Retry-After with its 429s and 503s, and
+        // X-Clip-Error: timeout with the 500 for a job that ran past its timeout.
+        const answer = { clip: null, trim: null };
+        // The API is on another origin, so the page reads those headers only because the server's CORS
+        // headers (sent on every answer) expose them.
+        const cors = {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "Content-Disposition, Retry-After, X-Clip-Error",
+        };
+        const refuse = (kind) => async (route) => {
+            const a = answer[kind];
+            if (!a) return route.fallback();
+            await route.fulfill({
+                status: a.status,
+                contentType: "text/plain; charset=utf-8",
+                headers: {
+                    ...cors,
+                    ...(a.retryAfter ? { "Retry-After": String(a.retryAfter) } : {}),
+                    ...(a.clipError ? { "X-Clip-Error": a.clipError } : {}),
+                },
+                body: `${a.text || "refused"}\n`,
+            });
+        };
+        const tooLong = "Making the clip took too long. Try a shorter range, or try again later.";
+        await loadInDevmode(page, mockconst.keyName, async (p) => {
+            await p.route("**/clip", refuse("clip"));
+            await p.route("**/trim", refuse("trim"));
+        });
+        await waitForFullSync(page);
+        await expect(page.getByTestId(`transcript-line-${mockconst.emptyLineId}`)).toBeVisible();
+        await page.getByTestId("clip-mode-button").click();
+        await page.getByTestId(`line-button-${mockconst.emptyLineId - 2}`).click();
+        await page.getByTestId(`line-button-${mockconst.emptyLineId - 3}`).click();
+        await expect(page.getByText("Clip Editor")).toBeVisible();
+        await page.getByRole("combobox", { name: "File Format" }).click();
+        await page.getByRole("option", { name: "MP3 (Audio)" }).click();
+
+        const direct = page.getByRole("button", { name: "Direct Download" });
+        const error = page.getByTestId("clip-error");
+
+        answer.clip = { status: 429, retryAfter: 30 };
+        await direct.click();
+        await expect(error).toHaveText(
+            "Too many clips have been requested from your connection. Try again in 30 seconds.",
+        );
+
+        answer.clip = { status: 503, retryAfter: 5 };
+        await direct.click();
+        await expect(error).toHaveText("The server is busy making other clips. Try again in 5 seconds.");
+
+        answer.clip = { status: 404, text: "Stream not found" };
+        await direct.click();
+        await expect(error).toContainText("no longer available");
+
+        answer.clip = { status: 400, text: "Some lines in this range have no media" };
+        await direct.click();
+        await expect(error).toHaveText("The server can't make this clip: Some lines in this range have no media.");
+
+        // A 504 means the clip took too long, for a server reached directly (Cloudflare replaces an origin's
+        // 504 with its own page, which lacks the CORS headers, so the browser would report a network failure).
+        answer.clip = { status: 504, text: tooLong };
+        await direct.click();
+        await expect(error).toHaveText("Making this clip took too long. Try a shorter range or try again later.");
+
+        // Something broke on the server.
+        answer.clip = { status: 500, text: "Server error" };
+        await direct.click();
+        await expect(error).toHaveText("The server ran into a problem and could not make this clip. Try again later.");
+
+        // What the server sends for a clip that took too long: a 500, which Cloudflare passes through, marked
+        // with X-Clip-Error: timeout.
+        answer.clip = { status: 500, clipError: "timeout", text: tooLong };
+        await direct.click();
+        await expect(error).toHaveText("Making this clip took too long. Try a shorter range or try again later.");
+
+        // The editor stays open and usable: once the server agrees, the trim step opens.
+        answer.clip = null;
+        await page.getByRole("button", { name: "Trim Clip" }).click();
+        await expect(page.getByText("Trim your clip")).toBeVisible();
+        await expect(error).toHaveCount(0);
+
+        // A trim of a clip the server no longer has.
+        await expect(page.getByRole("spinbutton", { name: "End" })).not.toHaveValue("0");
+        await page.getByRole("spinbutton", { name: "Start" }).fill("1");
+        await page.getByRole("spinbutton", { name: "Start" }).blur();
+        answer.trim = { status: 404, text: "Source file not found" };
+        await page.getByRole("button", { name: "Download Clip" }).click();
+        await expect(error).toContainText("create the clip again");
+        await expect(page.getByText("Trim your clip")).toBeVisible();
+
+        // A trim that took too long.
+        answer.trim = { status: 500, clipError: "timeout", text: tooLong };
+        await page.getByRole("button", { name: "Download Clip" }).click();
+        await expect(error).toHaveText("Trimming this clip took too long. Try again later.");
+        await expect(page.getByText("Trim your clip")).toBeVisible();
+    });
+
+    // Cancel while the server is still making the clip, then reopen the editor before the answer lands. Cancel
+    // must abort the request: the server only frees the job's slot and the address's in-flight place once the
+    // connection closes. The late answer must also change nothing (no download for Direct Download, no trim
+    // step for Trim Clip), even if the abort is lost, which the second variant checks by disabling
+    // AbortController.abort so that only the popup's request token stands in the way.
+    for (const button of ["Direct Download", "Trim Clip"]) {
+        for (const abortLost of [false, true]) {
+            const title = `Cancel during a slow ${button} drops the late answer${abortLost ? " even if the abort is lost" : ""}`;
+            test(title, async ({ page }) => {
+                test.skip(process.env.MOCK_API !== "true", "needs the mocked server");
+                if (abortLost) {
+                    await page.addInitScript(() => {
+                        AbortController.prototype.abort = () => {};
+                    });
+                }
+                const held = heldClipAnswer();
+                await loadInDevmode(page, mockconst.keyName, async (p) => {
+                    await p.route("**/clip", held.handler);
+                });
+                // A download navigates to the clip; the trim step loads it to draw the waveform.
+                const clipFetches = [];
+                page.on("request", (request) => {
+                    if (request.url().includes("/clips/")) clipFetches.push(request.url());
+                });
+                // The failure text differs by browser (net::ERR_ABORTED, Load request cancelled), so only count.
+                const aborted = [];
+                const finished = [];
+                page.on("requestfailed", (request) => {
+                    if (request.url().endsWith("/clip")) aborted.push(request.failure()?.errorText);
+                });
+                page.on("requestfinished", (request) => {
+                    if (request.url().endsWith("/clip")) finished.push(request.url());
+                });
+                await waitForFullSync(page);
+                await expect(page.getByTestId(`transcript-line-${mockconst.emptyLineId}`)).toBeVisible();
+
+                await openClipEditor(page);
+                await page.getByRole("button", { name: button }).click();
+                await held.received;
+                await expect(page.getByRole("button", { name: "Processing..." })).toHaveCount(2);
+                await page.getByRole("button", { name: "Cancel" }).click();
+                await expect(page.getByText("Clip Editor")).not.toBeVisible();
+                // Cancel ends the request at once, while the server is still working on it.
+                if (!abortLost) await expect.poll(() => aborted.length).toBe(1);
+
+                // Reopened while the old request is still unanswered: a fresh config step, ready for a new clip.
+                await openClipEditor(page);
+                await expect(page.getByRole("button", { name: "Direct Download" })).toBeEnabled();
+                await expect(page.getByRole("button", { name: "Trim Clip" })).toBeEnabled();
+
+                held.release();
+                await held.answered;
+                // Without the abort the late answer does reach the page; only the request token drops it.
+                if (abortLost) await expect.poll(() => finished.length).toBe(1);
+                // Give a late answer the time it would need to navigate or open the trim step.
+                await page.waitForTimeout(500);
+                expect(clipFetches).toEqual([]);
+                await expect(page.getByText("Clip Editor")).toBeVisible();
+                await expect(page.getByText("Trim your clip")).toHaveCount(0);
+                await expect(page.getByRole("button", { name: "Direct Download" })).toBeEnabled();
+                await expect(page.getByTestId("clip-error")).toHaveCount(0);
+            });
+        }
+    }
+
     test("hotkeys fire when seek slider has focus", async ({ page, browserName }) => {
         test.skip(browserName !== "chromium", "Trim preview audio is most stable on Chromium");
         await loadInDevmode(page, mockconst.keyName);
@@ -887,6 +1084,37 @@ test.describe("Past stream in the URL", () => {
         await loadInDevmode(page, `${mockconst.keyName}/?stream=does-not-exist`);
         await waitForFullSync(page);
         await expect(page).not.toHaveURL(/\?stream=/);
+        await expect(page.getByTestId(`transcript-line-${mockconst.emptyLineId}`)).toBeVisible();
+    });
+
+    test("a stream the server answers 404 for is dropped from the link right away", async ({ page }) => {
+        test.skip(process.env.MOCK_API !== "true", "needs the mocked server");
+        // A shared line link to a stream retention removed. The past-streams list never arrives here, so
+        // only the 404 can tell the page the stream is gone.
+        await loadInDevmode(page, `${mockconst.keyName}/?stream=rotated-out#L40`, async (_p, mockData) => {
+            delete mockData.pastStreams;
+        });
+        await expect(page.getByTestId("toast")).toContainText("That stream is no longer available");
+        await expect(page).not.toHaveURL(/\?stream=/);
+        await expect(page).not.toHaveURL(/#L40/);
+        await expect(page.getByTestId(`transcript-line-${mockconst.emptyLineId}`)).toBeVisible();
+    });
+
+    test("an empty past stream from an older server (a null body) does not break the page", async ({ page }) => {
+        test.skip(process.env.MOCK_API !== "true", "needs the mocked server");
+        await loadInDevmode(page, `${mockconst.keyName}/?stream=${mockconst.pastStreamId}`, async (p) => {
+            await p.route(`**/transcript/${mockconst.pastStreamId}`, (route) =>
+                route.fulfill({ contentType: "application/json", body: "null\n" }),
+            );
+        });
+        await expect(page.getByText(mockconst.pastStreamTitle)).toBeVisible();
+        await expect(page).toHaveURL(new RegExp(`\\?stream=${mockconst.pastStreamId}$`));
+        await expect(page.locator('[data-testid^="transcript-line-"]')).toHaveCount(0);
+        await expect(page.getByTestId("error-boundary")).toHaveCount(0);
+
+        // Switching to the live stream works as usual.
+        await page.getByRole("combobox").click();
+        await page.getByRole("option", { name: mockconst.title }).click();
         await expect(page.getByTestId(`transcript-line-${mockconst.emptyLineId}`)).toBeVisible();
     });
 });

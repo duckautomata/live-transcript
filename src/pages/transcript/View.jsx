@@ -81,6 +81,9 @@ export default function View({ wsKey }) {
     const [isHeaderMinimized, setIsHeaderMinimized] = useState(false);
     const [isLoadingPastStream, setIsLoadingPastStream] = useState(false);
     const [pastStreamError, setPastStreamError] = useState(null);
+    // A past stream the server answered 404 for: gone (deleted, or rotated out by retention) even if the
+    // past-streams list has not caught up or not arrived yet.
+    const [missingStreamId, setMissingStreamId] = useState(null);
     const searchInputRef = useRef(null);
 
     // ---------------------------------------------------------------------------------------------
@@ -106,7 +109,9 @@ export default function View({ wsKey }) {
     useEffect(() => {
         if (!streamParam) return;
         const isLiveStream = streamId !== "" && streamParam === streamId;
-        const isUnknown = pastStreamsLoaded && !pastStreams.some((s) => s.streamId === streamParam);
+        const isUnknown =
+            streamParam === missingStreamId ||
+            (pastStreamsLoaded && !pastStreams.some((s) => s.streamId === streamParam));
         if (!isLiveStream && !isUnknown) return;
 
         const params = new URLSearchParams(location.search);
@@ -125,6 +130,7 @@ export default function View({ wsKey }) {
     }, [
         streamParam,
         streamId,
+        missingStreamId,
         pastStreamsLoaded,
         pastStreams,
         location.pathname,
@@ -145,6 +151,7 @@ export default function View({ wsKey }) {
         let active = true;
 
         const fetchTranscript = async () => {
+            setMissingStreamId(null);
             if (!pastStreamViewing) {
                 resetPastStreamTranscript();
                 setIsLoadingPastStream(false);
@@ -155,12 +162,23 @@ export default function View({ wsKey }) {
             setIsLoadingPastStream(true);
             setPastStreamError(null);
             try {
-                const response = await fetch(`${server}/${wsKey}/transcript/${pastStreamViewing}`);
+                const response = await fetch(`${server}/${wsKey}/transcript/${encodeURIComponent(pastStreamViewing)}`);
+                if (response.status === 404) {
+                    // The server does not have this stream (any more): treat it like an unknown `?stream=`,
+                    // which drops the param and says so, instead of showing an error for a stale link.
+                    if (active) {
+                        resetPastStreamTranscript();
+                        setMissingStreamId(pastStreamViewing);
+                    }
+                    return;
+                }
                 if (!response.ok) {
                     throw new Error("Failed to fetch transcript");
                 }
                 const data = await response.json();
                 if (active) {
+                    // An empty stream is `[]`, but older servers answer `null`; the slice stores anything
+                    // that is not an array as an empty transcript, so neither can break the render.
                     setPastStreamTranscript(data);
                 }
             } catch (error) {

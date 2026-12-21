@@ -132,6 +132,8 @@ const existingEvent = () => ({
  * the account routes answer 401, `log` is the delivery trail, `tests` the test sends. `oldServer` answers
  * like a server from before {description}: no line-count placeholder, no `blanks` or `shortened` in a
  * preview's sample. `tallPreview` renders a 60-line card description, and `shortened` reports it as cut.
+ * `previewRefusals` makes that many preview requests answer 429 (`previewRefusalStatus` picks another
+ * status, e.g. 503), each with a one-second Retry-After; `refused` counts them.
  */
 async function mockNotificationsApi(page, { events = [], state = {} } = {}) {
     state.preview = 0;
@@ -221,6 +223,15 @@ async function mockNotificationsApi(page, { events = [], state = {} } = {}) {
         const url = req.url();
         if (url.endsWith("/preview")) {
             if (!authed(route)) return unauthorized(route);
+            if (state.previewRefusals > 0) {
+                state.previewRefusals -= 1;
+                state.refused = (state.refused || 0) + 1;
+                return route.fulfill({
+                    status: state.previewRefusalStatus || 429,
+                    headers: { "Retry-After": "1", "Access-Control-Expose-Headers": "Retry-After" },
+                    json: { error: "Too many previews. Try again in a moment." },
+                });
+            }
             state.preview += 1;
             if (state.slowPreview) await new Promise((r) => setTimeout(r, 2000));
             const draft = req.postDataJSON().event;
@@ -500,6 +511,35 @@ test("typing never dims the preview and only message changes ask the server", as
     await expect(page.getByTestId("discord-preview")).toContainText("Hello everyone, we are live");
     await expect(page.getByTestId("preview-updating")).toHaveCount(0);
     expect(state.preview).toBe(before + 1);
+});
+
+test("a busy or rate-limited server keeps the last preview and renders again later", async ({ page }) => {
+    page.allowConsoleError("the server responded with a status of 429");
+    page.allowConsoleError("the server responded with a status of 503");
+    const state = {};
+    await loadInDevmode(page, `notifications/?channel=${mockconst.keyName}`, (p) => mockNotificationsApi(p, { state }));
+    await createAccount(page);
+    await page.getByTestId("events-new").click();
+    await showPane(page, "preview");
+    await expect(page.getByTestId("discord-preview")).toContainText("A mocked stream");
+    await showPane(page, "edit");
+
+    // Too many previews, then a busy server: no error flashes, the old rendering stays up as updating,
+    // and the draft is rendered once the server's wait is over.
+    state.previewRefusals = 1;
+    await page.getByTestId("editor-content").fill("First edit");
+    await expect.poll(() => state.refused).toBe(1);
+    state.previewRefusals = 1;
+    state.previewRefusalStatus = 503;
+    await page.getByTestId("editor-content").fill("Second edit, while waiting");
+    await showPane(page, "preview");
+    await expect(page.getByTestId("preview-updating")).toBeVisible();
+    await expect(page.getByTestId("discord-preview")).toContainText("A mocked stream");
+    await expect(page.getByTestId("editor-preview-note")).not.toContainText("Preview failed");
+    await expect(page.getByTestId("discord-preview")).toContainText("Second edit, while waiting", { timeout: 10_000 });
+    await expect(page.getByTestId("preview-updating")).toHaveCount(0);
+    await expect(page.getByTestId("editor-preview-note")).not.toContainText("Preview failed");
+    expect(state.refused).toBe(2);
 });
 
 test("editing, testing, pausing and deleting an existing event", async ({ page }) => {
