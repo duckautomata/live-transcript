@@ -75,19 +75,41 @@ export const downloadClipUrl = (mediaBaseUrl, wsKey, streamId, fileId, fileForma
     }
 };
 
+// How the server names the sizes of a frame. "thumb" is 180px on its longer side, "medium" 320px, and "full"
+// is the video's own resolution. "legacy" is the single .jpg that streams from before those sizes have; it
+// can go, along with every `fallbackSrc`, once the last of those streams has expired from storage (7 days).
+const FRAME_FILES = { thumb: "_t.webp", medium: "_m.webp", full: ".webp", legacy: ".jpg" };
+
 /**
  * @param {string} mediaBaseUrl the mediaBaseUrl that we received from the server
  * @param {string} wsKey the key that we are currently connected to
- * @param {string} streamId the stream of the clip
- * @param {string} fileId the id of the clip file
- * @returns {string} the full url to play the clip
+ * @param {string} streamId the stream of the frame
+ * @param {string} fileId the id of the line's media file
+ * @param {"thumb" | "medium" | "full" | "legacy"} size which of the frame's files to load
+ * @returns {string} the full url of the frame
  */
-export const getFrameUrl = (mediaBaseUrl, wsKey, streamId, fileId) => {
+export const getFrameUrl = (mediaBaseUrl, wsKey, streamId, fileId, size) => {
     if (!wsKey || !streamId || !fileId) {
         return undefined;
     } else if (mediaBaseUrl === "") {
-        return `${server}/${wsKey}/frame/${streamId}/${fileId}.jpg`;
+        return `${server}/${wsKey}/frame/${streamId}/${fileId}${FRAME_FILES[size]}`;
     } else {
-        return `${mediaBaseUrl}/${wsKey}/${streamId}/frame/${fileId}.jpg`;
+        return `${mediaBaseUrl}/${wsKey}/${streamId}/frame/${fileId}${FRAME_FILES[size]}`;
     }
+};
+
+/**
+ * The image props for a frame shown as a grid tile (about 184px on its longer side). The browser loads the
+ * one file that suits its screen: the medium one on a high-density display such as a phone.
+ * @param {string} mediaBaseUrl the mediaBaseUrl that we received from the server
+ * @param {string} wsKey the key that we are currently connected to
+ * @param {string} streamId the stream of the frame
+ * @param {string} fileId the id of the line's media file
+ * @returns {{ src?: string, srcSet?: string, fallbackSrc?: string }}
+ */
+export const frameThumbnail = (mediaBaseUrl, wsKey, streamId, fileId) => {
+    const url = (size) => getFrameUrl(mediaBaseUrl, wsKey, streamId, fileId, size);
+    const src = url("thumb");
+    if (!src) return {};
+    return { src, srcSet: `${src} 1x, ${url("medium")} 2x`, fallbackSrc: url("legacy") };
 };

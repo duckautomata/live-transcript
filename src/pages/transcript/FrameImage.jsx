@@ -2,16 +2,28 @@ import { useState } from "react";
 import { Box, Typography } from "@mui/material";
 import { BrokenImage } from "@mui/icons-material";
 
-const FrameImage = ({ src, alt, style, ...props }) => {
-    const [error, setError] = useState(false);
+/**
+ * A frame, or an "Image Unavailable" box when it cannot be loaded. Other props go to the <img>.
+ * @param {object} props
+ * @param {string} props.src
+ * @param {string} [props.srcSet]
+ * @param {string} [props.fallbackSrc] - Tried once when `src` (or the `srcSet` file picked instead) fails.
+ * @param {string} props.alt
+ * @param {object} [props.style]
+ */
+const FrameImage = ({ src, srcSet, fallbackSrc, alt, style, ...props }) => {
+    const [failures, setFailures] = useState(0);
     const [prevSrc, setPrevSrc] = useState(src);
 
     if (src !== prevSrc) {
         setPrevSrc(src);
-        setError(false);
+        setFailures(0);
     }
 
-    if (error) {
+    const sources = [{ src, srcSet }];
+    if (fallbackSrc) sources.push({ src: fallbackSrc });
+
+    if (failures >= sources.length) {
         return (
             <Box
                 sx={{
@@ -31,7 +43,7 @@ const FrameImage = ({ src, alt, style, ...props }) => {
         );
     }
 
-    return <img src={src} alt={alt} onError={() => setError(true)} style={style} {...props} />;
+    return <img {...sources[failures]} alt={alt} onError={() => setFailures((n) => n + 1)} style={style} {...props} />;
 };
 
 export default FrameImage;

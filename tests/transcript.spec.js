@@ -370,7 +370,77 @@ test.describe("Transcript frame", () => {
         await page.keyboard.press("ArrowRight");
         await expect(page.getByTestId(`transcript-line-${mockconst.emptyLineId}`)).toBeVisible();
     });
+
+    test("loads a thumbnail for the grid and the full frame for the dialog", async ({ page }) => {
+        const requested = recordFrameRequests(page);
+        await loadInDevmode(page, mockconst.keyName);
+        await waitForFullSync(page);
+        await page.getByTestId("transcript-tab-visual").click();
+
+        // Not the newest line: its medium file is loaded to measure the stream's shape, and a browser that
+        // already has a larger file than it needs uses that one.
+        const lineId = mockconst.emptyLineId - 1;
+        const tile = page.getByTestId(`transcript-frame-${lineId}`);
+        const isHighDensity = await page.evaluate(() => window.devicePixelRatio >= 2);
+        await expectLoadedFrame(tile.getByRole("img"), isHighDensity ? /_m\.webp$/ : /_t\.webp$/);
+        expect(requested.filter((file) => !/_[tm]\.webp$/.test(file))).toEqual([]);
+
+        await tile.click();
+        const frame = page.getByRole("dialog").getByRole("img", { name: `Frame ${lineId}` });
+        await expectLoadedFrame(frame, /\/[^/_]+\.webp$/);
+        expect(requested.filter((file) => file.endsWith(".jpg"))).toEqual([]);
+    });
+
+    test("falls back to the .jpg of a stream from before the thumbnails", async ({ page }) => {
+        await loadInDevmode(page, mockconst.keyName, async (page) => {
+            await page.route("**/frame/**/*.webp", (route) => route.fulfill({ status: 404, body: "" }));
+        });
+        await waitForFullSync(page);
+        await page.getByTestId("transcript-tab-visual").click();
+
+        const tile = page.getByTestId(`transcript-frame-${mockconst.emptyLineId}`);
+        await expectLoadedFrame(tile.getByRole("img"), /\.jpg$/);
+        await tile.click();
+        const frame = page.getByRole("dialog").getByRole("img", { name: `Frame ${mockconst.emptyLineId}` });
+        await expectLoadedFrame(frame, /\.jpg$/);
+        await expect(page.getByText("Image Unavailable")).toHaveCount(0);
+    });
+
+    test("says so when a frame has no file at all", async ({ page }) => {
+        await loadInDevmode(page, mockconst.keyName, async (page) => {
+            await page.route("**/frame/**", (route) => route.fulfill({ status: 404, body: "" }));
+        });
+        await waitForFullSync(page);
+        await page.getByTestId("transcript-tab-visual").click();
+        const tile = page.getByTestId(`transcript-frame-${mockconst.emptyLineId}`);
+        await expect(tile.getByText("Image Unavailable")).toBeVisible();
+    });
 });
+
+/**
+ * Collects the file name of every frame the page asks for, from now on.
+ * @param {import("@playwright/test").Page} page
+ * @returns {string[]}
+ */
+function recordFrameRequests(page) {
+    const files = [];
+    page.on("request", (request) => {
+        const { pathname } = new URL(request.url());
+        if (pathname.includes("/frame/")) files.push(pathname.split("/").pop());
+    });
+    return files;
+}
+
+/**
+ * Waits for an image to have loaded, from a URL matching `url`.
+ * @param {import("@playwright/test").Locator} img
+ * @param {RegExp} url
+ */
+async function expectLoadedFrame(img, url) {
+    await expect
+        .poll(() => img.evaluate((el) => (el.complete && el.naturalWidth > 0 ? el.currentSrc : "not loaded")))
+        .toMatch(url);
+}
 
 test.describe("Transcript line", () => {
     test("tag helper", async ({ page }, testInfo) => {

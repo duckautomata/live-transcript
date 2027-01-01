@@ -121,7 +121,7 @@ export async function loadInDevmode(page, pathUrl, setup) {
 
     // Mock Images using a local placeholder image
     const mockImageBuffer = await fs.readFile(path.resolve(__dirname, "mocks/mockImage.jpg"));
-    await page.route("**/*.{jpg,png,jpeg}*", async (route) => {
+    await page.route("**/*.{jpg,png,jpeg,webp}*", async (route) => {
         if (route.request().resourceType() === "script") {
             return route.fallback();
         }

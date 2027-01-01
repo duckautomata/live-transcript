@@ -16,7 +16,7 @@ import styled from "@emotion/styled";
 import Line from "./Line";
 import FrameItem from "./FrameItem";
 import FrameImage from "./FrameImage";
-import { getFrameUrl } from "../../logic/mediaUrls";
+import { frameThumbnail, getFrameUrl } from "../../logic/mediaUrls";
 import { useAppStore } from "../../store/store";
 
 /**
@@ -60,6 +60,13 @@ const DEFAULT_ASPECT_RATIO = 16 / 9;
 // The longest side of a desktop tile. Widescreen tiles are 200x113, vertical ones 113x200, so a
 // column of either takes about the same room.
 const TILE_MAX_PX = 200;
+
+// The dialog is as wide as its frame, which is as tall as leaves room for the line below it. It stays wide
+// enough to read that line next to a vertical frame, and stops where a 1080p frame would be enlarged.
+const DIALOG_FRAME_HEIGHT = "70vh";
+const DIALOG_PADDING_PX = 48; // DialogContent's own, left and right
+const DIALOG_MIN_PX = 900;
+const DIALOG_MAX_PX = 1920 + DIALOG_PADDING_PX;
 
 /**
  * TranscriptFrame component for displaying the transcript as a grid of frames.
@@ -106,31 +113,39 @@ export default function TranscriptFrame({
     // The component is keyed by stream, so this resets when a different stream is opened.
     const [measuredRatio, setMeasuredRatio] = useState(null);
 
-    const probeUrl = useMemo(() => {
-        const line = reversedDisplayData.find((l) => l.mediaAvailable);
-        return line ? getFrameUrl(mediaBaseUrl, wsKey, streamId, line.fileId) : undefined;
-    }, [reversedDisplayData, mediaBaseUrl, wsKey, streamId]);
+    const probeFileId = useMemo(
+        () => reversedDisplayData.find((line) => line.mediaAvailable)?.fileId,
+        [reversedDisplayData],
+    );
 
     useEffect(() => {
-        if (measuredRatio !== null || !probeUrl) return;
+        if (measuredRatio !== null) return;
+        // Not the smallest size: its height is rounded to 101px for a 16/9 video, this one is exact.
+        const probeUrl = getFrameUrl(mediaBaseUrl, wsKey, streamId, probeFileId, "medium");
+        if (!probeUrl) return;
 
-        let cancelled = false;
         const img = new Image();
         img.onload = () => {
-            if (!cancelled && img.naturalWidth > 0 && img.naturalHeight > 0) {
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
                 setMeasuredRatio(img.naturalWidth / img.naturalHeight);
             }
+        };
+        img.onerror = () => {
+            img.onerror = null;
+            img.src = getFrameUrl(mediaBaseUrl, wsKey, streamId, probeFileId, "legacy");
         };
         img.src = probeUrl;
 
         return () => {
-            cancelled = true;
             img.onload = null;
+            img.onerror = null;
         };
-    }, [probeUrl, measuredRatio]);
+    }, [mediaBaseUrl, wsKey, streamId, probeFileId, measuredRatio]);
 
     const aspectRatio = measuredRatio ?? DEFAULT_ASPECT_RATIO;
     const isVertical = aspectRatio < 1;
+    // How wide a frame as tall as the dialog allows is.
+    const dialogFrameWidth = `calc(${DIALOG_FRAME_HEIGHT} * ${aspectRatio})`;
 
     const gridContext = useMemo(() => {
         if (isMobile) {
@@ -226,6 +241,8 @@ export default function TranscriptFrame({
         setSelectedId(null);
     };
 
+    const selectedThumbnail = frameThumbnail(mediaBaseUrl, wsKey, streamId, selectedLine?.fileId);
+
     return (
         <Box sx={{ flexGrow: 1, height: "100%", minHeight: 0 }}>
             {displayData.length === 0 ? (
@@ -269,16 +286,34 @@ export default function TranscriptFrame({
                 />
             )}
 
-            <Dialog open={!!selectedLine} onClose={handleClose} maxWidth="md" fullWidth aria-label="Frame details">
-                <DialogContent>
+            <Dialog
+                open={!!selectedLine}
+                onClose={handleClose}
+                maxWidth={false}
+                fullWidth
+                aria-label="Frame details"
+                slotProps={{
+                    paper: {
+                        sx: isMobile
+                            ? { m: 1, width: "calc(100% - 16px)", maxWidth: "none" }
+                            : {
+                                  maxWidth: `clamp(${DIALOG_MIN_PX}px, ${dialogFrameWidth} + ${DIALOG_PADDING_PX}px, ${DIALOG_MAX_PX}px)`,
+                              },
+                    },
+                }}
+            >
+                <DialogContent sx={isMobile ? { px: 1.5 } : undefined}>
                     {selectedLine && (
                         <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
                             <Box
+                                // A new frame gets new images, so its thumbnail shows at once rather than
+                                // the previous frame staying up until the full image has loaded.
+                                key={selectedLine.id}
                                 sx={{
-                                    // A vertical frame is capped by height instead of width, so the box
-                                    // hugs the image rather than leaving black bars down both sides.
-                                    width: isVertical ? `min(100%, calc(70vh * ${aspectRatio}))` : "100%",
-                                    maxHeight: "70vh",
+                                    // Capped by height as well as width, so the box hugs the image rather
+                                    // than leaving black bars down both sides.
+                                    width: `min(100%, ${dialogFrameWidth})`,
+                                    position: "relative",
                                     mx: "auto",
                                     aspectRatio: String(aspectRatio),
                                     overflow: "hidden",
@@ -290,11 +325,37 @@ export default function TranscriptFrame({
                                 }}
                             >
                                 {selectedLine.mediaAvailable ? (
-                                    <FrameImage
-                                        src={getFrameUrl(mediaBaseUrl, wsKey, streamId, selectedLine.fileId)}
-                                        alt={`Frame ${selectedLine.id}`}
-                                        style={{ width: "100%", height: "100%", objectFit: "contain" }}
-                                    />
+                                    <>
+                                        {/* The tile's own image, already loaded, until the full one is. */}
+                                        <img
+                                            src={selectedThumbnail.src}
+                                            srcSet={selectedThumbnail.srcSet}
+                                            alt=""
+                                            style={{
+                                                position: "absolute",
+                                                width: "100%",
+                                                height: "100%",
+                                                objectFit: "contain",
+                                            }}
+                                        />
+                                        <FrameImage
+                                            src={getFrameUrl(
+                                                mediaBaseUrl,
+                                                wsKey,
+                                                streamId,
+                                                selectedLine.fileId,
+                                                "full",
+                                            )}
+                                            fallbackSrc={selectedThumbnail.fallbackSrc}
+                                            alt={`Frame ${selectedLine.id}`}
+                                            style={{
+                                                position: "relative",
+                                                width: "100%",
+                                                height: "100%",
+                                                objectFit: "contain",
+                                            }}
+                                        />
+                                    </>
                                 ) : (
                                     <CircularProgress color="secondary" />
                                 )}

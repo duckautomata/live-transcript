@@ -4,7 +4,7 @@ import { orange, purple, blue } from "@mui/material/colors";
 import FrameImage from "./FrameImage";
 import { useAppStore } from "../../store/store";
 import { unixToLocal, unixToRelative, unixToUTC } from "../../logic/dateTime";
-import { getFrameUrl } from "../../logic/mediaUrls";
+import { frameThumbnail } from "../../logic/mediaUrls";
 
 /**
  * One tile of the frame grid. Keyboard reachable (Enter / Space open the same dialog as a click).
@@ -112,7 +112,7 @@ const FrameItem = memo(
                     >
                         {line.mediaAvailable ? (
                             <FrameImage
-                                src={getFrameUrl(mediaBaseUrl, wsKey, streamId, line.fileId)}
+                                {...frameThumbnail(mediaBaseUrl, wsKey, streamId, line.fileId)}
                                 alt={`Frame ${line.id}`}
                                 loading="lazy"
                                 style={{
